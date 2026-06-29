@@ -421,6 +421,83 @@ class ProcessRegistry:
         return admit
 
     @staticmethod
+    def _is_pid_stopped_or_zombie(pid: Optional[int]) -> bool:
+        """Return True if the OS process is stopped (T) or zombie (Z).
+
+        On POSIX this covers the two frozen-but-unreaped states that keep
+        ``proc.poll()`` returning None forever:
+          - T (stopped):  SIGTTOU / SIGTTIN / SIGTSTP — background shells that
+            hit a terminal-I/O signal after the registry lost track of them.
+          - Z (zombie):   child exited but parent hasn't wait()'d — can happen
+            when the reader thread exits before the Popen handle is waited on.
+
+        Uses ``psutil`` (hard dep) so this works on Linux, FreeBSD, and macOS.
+        On Windows the states don't exist in the same form — always returns False.
+        """
+        if not pid:
+            return False
+        if _IS_WINDOWS:
+            return False
+        import psutil
+        try:
+            status = psutil.Process(pid).status()
+            return status in ("stopped", "zombie")
+        except psutil.NoSuchProcess:
+            return False
+        except Exception:
+            return False
+
+    def _reap_stopped_session(self, session: "ProcessSession") -> None:
+        """Kill a stopped/zombie background process and mark it finished.
+
+        Idempotent — checks session.exited under lock so a race with the
+        reader thread's ``finally`` block is safe.
+        """
+        if session is None or session.exited:
+            return
+
+        proc = getattr(session, "process", None)
+        pid = session.pid
+
+        # Best-effort kill: the process is frozen, so SIGKILL is the right
+        # tool.  Try psutil first (tree-kill children before parent), then
+        # fall back to os.kill.
+        if not _IS_WINDOWS and pid:
+            import psutil
+            try:
+                parent = psutil.Process(pid)
+                for child in parent.children(recursive=True):
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                parent.kill()
+            except psutil.NoSuchProcess:
+                pass
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (OSError, ProcessLookupError, PermissionError):
+                    pass
+        elif proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        with session._lock:
+            if session.exited:
+                return
+            session.exited = True
+            session.exit_code = -9  # SIGKILL
+
+        logger.info(
+            "Reaped stopped/zombie session %s (pid=%s, command=%.80s)",
+            session.id, pid or "?", session.command,
+        )
+        self._move_to_finished(session)
+
+    @staticmethod
     def _is_host_pid_alive(pid: Optional[int]) -> bool:
         """Best-effort liveness check for host-visible PIDs."""
         if not pid:
@@ -471,6 +548,12 @@ class ProcessRegistry:
         # than we spawned) must be treated as "our process exited", so it is
         # moved to finished and can never be tree-killed by a later kill().
         if self._host_pid_is_ours(session.pid, session.host_start_time):
+            # PID is alive — but check whether it's frozen.  A stopped or
+            # zombie process is technically alive (kill(pid,0) succeeds) yet
+            # will never exit on its own.  Reap it so the session doesn't
+            # appear "running" forever.
+            if self._is_pid_stopped_or_zombie(session.pid):
+                self._reap_stopped_session(session)
             return session
 
         with session._lock:
@@ -1144,12 +1227,15 @@ class ProcessRegistry:
         7 minutes on Feishu).
 
         This helper closes that window: when `session.exited` is still False
-        but the direct child's `Popen.poll()` reports an exit code, drain any
-        readable bytes non-blocking and flip `session.exited`. The orphaned
-        reader thread remains stuck on its blocking `read()` but is a daemon
+        but the direct child's ``Popen.poll()`` reports an exit code, drain any
+        readable bytes non-blocking and flip ``session.exited``. The orphaned
+        reader thread remains stuck on its blocking ``read()`` but is a daemon
         thread and will be reaped with the process.
 
-        Safe no-op on sessions without a local `Popen` (env/PTY), already-
+        Also checks for stopped/zombie OS processes (SIGTTOU / SIGTTIN) that
+        keep proc.poll() returning None forever and reaps them with SIGKILL.
+
+        Safe no-op on sessions without a local ``Popen`` (env/PTY), already-
         exited sessions, and detached-recovered sessions.
         """
         if session is None or session.exited:
@@ -1157,6 +1243,13 @@ class ProcessRegistry:
         proc = getattr(session, "process", None)
         if proc is None:
             return
+
+        # Check for stopped/zombie before polling — a stopped process has
+        # not exited, so proc.poll() returns None forever.  Reap it instead.
+        if self._is_pid_stopped_or_zombie(session.pid):
+            self._reap_stopped_session(session)
+            return
+
         try:
             rc = proc.poll()
         except Exception:
